@@ -141,6 +141,8 @@ KOKORO_DEVICE=auto                             # auto | cuda | mps | cpu (torch 
 DEFAULT_VOICE=af_bella
 QWEN_TTS_PRELOAD=false                         # true = load the Qwen3-TTS models at startup
 HIGGS_TTS_PRELOAD=false                        # true = load Higgs TTS 3 (+ default voice) at startup
+QWEN_TTS_PRELOAD_MODELS=custom,base,design     # which Qwen models preload loads; saved voices need only base
+MLX_CACHE_LIMIT_GB=2                           # cap on MLX's freed-buffer cache; off = MLX default (uncapped)
 HOST=0.0.0.0
 PORT=5000
 ```
@@ -619,7 +621,8 @@ curl -s http://localhost:5000/v1/audio/speech/qwen -H 'content-type: application
   VoiceDesign (`qwen3-tts-design`) and Base (saved voices).
 - Each of the three models (preset, design, saved-voice) loads on its first
   request (~5s from the local cache; `QWEN_TTS_PRELOAD=true` loads all three
-  at startup instead — ~9 GB resident). It runs on its own
+  at startup instead — ~9 GB resident; `QWEN_TTS_PRELOAD_MODELS=base` limits it
+  to the saved-voice model). It runs on its own
   MLX thread, so a long Qwen job doesn't queue Kokoro requests.
 
 ### Adding a voice from a real recording

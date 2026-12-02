@@ -33,7 +33,21 @@ log = logging.getLogger("cleanTTS")
 
 load_dotenv()
 
-WHISPER_MODEL = os.getenv("WHISPER_MODEL", "distil-large-v3")
+# MLX keeps freed GPU buffers cached for reuse and, uncapped, lets that cache
+# grow toward all of unified memory. With Parakeet, Qwen and Higgs in one
+# process it was measured at ~34 GB of MLX allocations on a 32 GB Mac (swapping,
+# and starving pyannote into MPS out-of-memory errors). Cap the cache; the
+# loaded models themselves are unaffected. "off" leaves MLX's default.
+_mlx_cache = os.getenv("MLX_CACHE_LIMIT_GB", "2").strip().lower()
+if _mlx_cache not in ("", "off", "none"):
+    try:
+        import mlx.core as _mx
+
+        _mx.set_cache_limit(int(float(_mlx_cache) * 1024**3))
+    except ImportError:
+        pass
+
+WHISPER_MODEL =os.getenv("WHISPER_MODEL", "distil-large-v3")
 # beam_size=1 (greedy) is ~2x faster and near-identical quality on distil
 # models; 5 is the faster-whisper default and safest for accuracy.
 WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
@@ -141,6 +155,12 @@ _loudness = os.getenv("QWEN_TTS_LOUDNESS", "-21").strip().lower()
 QWEN_TTS_LOUDNESS = None if _loudness in ("", "off", "none", "false", "0") else float(_loudness)
 QWEN_TTS_PRELOAD = os.getenv("QWEN_TTS_PRELOAD", "false").strip().lower() in ("1", "true", "yes", "on")
 QWEN_TTS_ALIASES = {"qwen3-tts", "qwen3_tts", "qwen-tts", "qwen"}
+# Which Qwen models QWEN_TTS_PRELOAD loads: comma-separated from custom,base,design
+# (default: all three). Each is a few GB of GPU memory; the others still load on
+# first use. Saved (cloned) voices only need `base`.
+QWEN_TTS_PRELOAD_MODELS = {
+    m.strip().lower() for m in os.getenv("QWEN_TTS_PRELOAD_MODELS", "custom,base,design").split(",") if m.strip()
+}
 # VoiceDesign: invents a voice from a text description in `instructions`. It
 # designs a NEW voice on every call, so it's for auditioning, not for a voice
 # you want to stay the same. To keep one, save a clip it made into
@@ -297,7 +317,10 @@ async def lifespan(app: FastAPI):
     log.info("Kokoro warmed up.")
 
     if QWEN_TTS_PRELOAD:
-        for repo in (QWEN_TTS_MODEL, QWEN_TTS_BASE_MODEL, QWEN_TTS_DESIGN_MODEL):
+        preload = {"custom": QWEN_TTS_MODEL, "base": QWEN_TTS_BASE_MODEL, "design": QWEN_TTS_DESIGN_MODEL}
+        for key, repo in preload.items():
+            if key not in QWEN_TTS_PRELOAD_MODELS:
+                continue
             await asyncio.get_running_loop().run_in_executor(QWEN_TTS_EXECUTOR, qwen_tts_model, repo)
 
     # Parakeet aligns Qwen's word timestamps (and is usually the default STT),
@@ -1401,6 +1424,21 @@ async def transcribe_parakeet(
     return sentences, duration
 
 
+def _finite_conf(value) -> float:
+    """Coerce a Parakeet confidence to a finite float in JSON-safe form.
+
+    Under GPU memory pressure (seen alongside MPS OOMs from diarization) MLX can
+    hand back NaN confidences. NaN is not valid JSON and 500s the whole
+    response, and max(nan, x) is still nan, so report it as 0.0 ("no
+    confidence") instead; clients thresholding on confidence will drop it.
+    """
+    try:
+        v = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if math.isfinite(v) else 0.0
+
+
 def parakeet_verbose_payload(sentences: list, duration: float, model_name: str) -> dict:
     """Render Parakeet output in the same verbose_json shape as Whisper.
 
@@ -1419,7 +1457,7 @@ def parakeet_verbose_payload(sentences: list, duration: float, model_name: str) 
     """
     segments = []
     for i, sn in enumerate(sentences):
-        conf = float(getattr(sn, "confidence", 0.0) or 0.0)
+        conf = _finite_conf(getattr(sn, "confidence", 0.0))
         segments.append({
             "id": i,
             "seek": 0,
@@ -1437,7 +1475,7 @@ def parakeet_verbose_payload(sentences: list, duration: float, model_name: str) 
             "confidence": round(conf, 6),
             "words": [
                 {"start": round(t.start, 3), "end": round(t.end, 3),
-                 "word": t.text, "confidence": round(float(t.confidence), 6)}
+                 "word": t.text, "confidence": round(_finite_conf(t.confidence), 6)}
                 for t in getattr(sn, "tokens", [])
             ],
         })
@@ -1633,9 +1671,16 @@ def diarize_bytes(
         ) if v is not None
     }
 
-    output = pipeline(
-        {"waveform": waveform, "sample_rate": DIARIZE_SAMPLE_RATE}, **hints
-    )
+    try:
+        output = pipeline(
+            {"waveform": waveform, "sample_rate": DIARIZE_SAMPLE_RATE}, **hints
+        )
+    finally:
+        # torch keeps freed MPS blocks reserved (measured ~7 GB after a long
+        # file), which then starves MLX's models of unified memory. Hand them
+        # back; this only frees unused blocks, so concurrent jobs are safe.
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
     # pyannote 4 wraps the result: DiarizeOutput.speaker_diarization. Older
     # pipelines return the Annotation directly.
     annotation = getattr(output, "speaker_diarization", output)
